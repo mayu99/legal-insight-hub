@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Clock, Trash2, MessageSquare } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { useNavigate } from "react-router-dom";
+import { getLocalChatHistory, removeLocalChatSession, type LocalChatSession } from "@/stores/chatHistoryStore";
 
 interface ChatSession {
   id: string;
@@ -24,27 +25,71 @@ export default function History() {
   }, []);
 
   async function fetchSessions() {
-    const { data, error } = await supabase
-      .from("chat_sessions")
-      .select("*")
-      .order("updated_at", { ascending: false });
+    let dbSessions: ChatSession[] = [];
+    let dbError = false;
 
-    if (error) {
-      toast({ title: "Error loading history", variant: "destructive" });
-    } else {
-      setSessions((data as unknown as ChatSession[]) || []);
+    // 1. Try Supabase first
+    try {
+      const { data, error } = await supabase
+        .from("chat_sessions")
+        .select("*")
+        .order("updated_at", { ascending: false });
+
+      if (error) {
+        console.error("History Fetch Error (Supabase):", error);
+        dbError = true;
+      } else {
+        dbSessions = (data as unknown as ChatSession[]) || [];
+      }
+    } catch (err) {
+      console.error("History Fetch Error (network):", err);
+      dbError = true;
     }
+
+    // 2. Get local chat history from localStorage
+    const localSessions = getLocalChatHistory();
+    const localAsChatSession: ChatSession[] = localSessions.map((s) => ({
+      id: s.id,
+      title: s.title,
+      messages: s.messages,
+      created_at: s.created_at,
+      updated_at: s.updated_at,
+    }));
+
+    // 3. Merge: Supabase + local (deduplicate by ID, prefer Supabase data)
+    const dbIds = new Set(dbSessions.map((s) => s.id));
+    const localOnly = localAsChatSession.filter((s) => !dbIds.has(s.id));
+    const merged = [...dbSessions, ...localOnly].sort(
+      (a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime()
+    );
+
+    setSessions(merged);
     setLoading(false);
+
+    // Only show error toast if BOTH sources returned nothing
+    // (don't alarm the user if local history has data)
+    if (dbError && merged.length === 0) {
+      // No data at all — show graceful empty state (no error toast)
+      console.warn("Supabase unreachable and no local chat history found.");
+    }
   }
 
   async function deleteSession(id: string) {
-    const { error } = await supabase.from("chat_sessions").delete().eq("id", id);
-    if (error) {
-      toast({ title: "Failed to delete", variant: "destructive" });
-    } else {
-      setSessions((prev) => prev.filter((s) => s.id !== id));
-      toast({ title: "Chat deleted" });
+    // Remove from local storage first (always works)
+    removeLocalChatSession(id);
+
+    // Try Supabase deletion (non-blocking)
+    try {
+      const { error } = await supabase.from("chat_sessions").delete().eq("id", id);
+      if (error) {
+        console.warn("Supabase delete failed:", error);
+      }
+    } catch {
+      // Supabase unreachable — local deletion already handled
     }
+
+    setSessions((prev) => prev.filter((s) => s.id !== id));
+    toast({ title: "Chat deleted" });
   }
 
   function loadSession(session: ChatSession) {

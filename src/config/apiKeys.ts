@@ -1,8 +1,6 @@
-// ⚠️ DEPRECATED — This file is NOT imported by the active service layer.
-// The HF key is now read from the env variable VITE_HUGGING_FACE_ACCESS_TOKEN.
-// See src/services/legalAI.ts for the active AI call logic.
+//The dedicated URL provided by Hugging Face when you spin up your fine-tuned model
+//VITE_HF_CUSTOM_ENDPOINT_URL=https://ab12cd34ef56gh78.us-east-1.aws.endpoints.huggingface.cloud/v1
 
-export const HUGGING_FACE_API_KEY = import.meta.env.VITE_HUGGING_FACE_ACCESS_TOKEN || "";
+// Your Hugging Face Access Token
+//VITE_HF_API_TOKEN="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"
 
-// Active endpoint used by legalAI.ts (for reference only):
-export const HUGGING_FACE_ENDPOINT = "https://router.huggingface.co/v1/chat/completions";

@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useSearchParams, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -13,6 +13,10 @@ import {
   Loader2,
 } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
+import { addLocalDocument } from "@/stores/localDocumentStore";
+import { useLocalDocuments } from "@/hooks/useLocalDocuments";
+import { extractPdfText } from "@/services/openaiService";
+import { toast } from "@/hooks/use-toast";
 
 interface Document {
   id: string;
@@ -38,6 +42,25 @@ export default function Vault() {
   const [search, setSearch] = useState("");
   const [uploading, setUploading] = useState(false);
   const [loading, setLoading] = useState(true);
+  const localDocuments = useLocalDocuments();
+
+  // Merge Supabase documents with local-only documents (dedup by name)
+  const allDocuments = useMemo(() => {
+    const supabaseNames = new Set(documents.map((d) => d.name));
+    const localOnly = localDocuments
+      .filter((d) => !supabaseNames.has(d.name))
+      .filter((d) => activeFolder === null || d.folder === activeFolder)
+      .map((d) => ({
+        id: d.id,
+        name: d.name,
+        file_path: d.file_path,
+        status: d.status as "pending" | "analyzed",
+        folder: d.folder,
+        file_type: d.file_type,
+        uploaded_at: d.uploaded_at,
+      }));
+    return [...documents, ...localOnly];
+  }, [documents, localDocuments, activeFolder]);
 
   useEffect(() => {
     loadDocuments();
@@ -70,16 +93,44 @@ export default function Vault() {
     if (!files?.length) return;
 
     setUploading(true);
-    try {
-      for (const file of Array.from(files)) {
-        const filePath = `uploads/${Date.now()}_${file.name}`;
+    for (const file of Array.from(files)) {
+      const localId = crypto.randomUUID();
+      const filePath = `uploads/${Date.now()}_${file.name}`;
+      const fileType = file.name.split(".").pop()?.toLowerCase() || "unknown";
+
+      // Extract text for PDFs (client-side, no network needed)
+      let extractedText = "";
+      if (fileType === "pdf") {
+        try {
+          extractedText = await extractPdfText(file);
+        } catch {
+          // extraction failed — continue without text
+        }
+      }
+
+      // Store locally first (always succeeds)
+      addLocalDocument(
+        {
+          id: localId,
+          name: file.name,
+          file_path: filePath,
+          status: extractedText ? "analyzed" : "pending",
+          folder: activeFolder,
+          file_type: fileType,
+          uploaded_at: new Date().toISOString(),
+          isLocal: true,
+          extractedText,
+        },
+        file
+      );
+
+      // Try Supabase sync (non-blocking)
+      try {
         const { error: uploadError } = await supabase.storage
           .from("legal-documents")
           .upload(filePath, file);
-
         if (uploadError) throw uploadError;
 
-        const fileType = file.name.split(".").pop()?.toLowerCase() || "unknown";
         const { error: dbError } = await supabase.from("documents").insert({
           name: file.name,
           file_path: filePath,
@@ -87,19 +138,20 @@ export default function Vault() {
           folder: activeFolder,
           file_type: fileType,
         });
-
         if (dbError) throw dbError;
+      } catch {
+        // Supabase sync failed — document is still available locally
+        console.warn("Supabase sync skipped (offline or bucket missing)");
       }
-      await loadDocuments();
-    } catch (err) {
-      console.error("Upload failed:", err);
-    } finally {
-      setUploading(false);
-      e.target.value = "";
     }
+
+    toast({ title: "Document uploaded", description: `${files.length} file(s) uploaded successfully.` });
+    await loadDocuments(); // Refresh Supabase list (may or may not succeed)
+    setUploading(false);
+    e.target.value = "";
   }
 
-  const filtered = documents.filter((d) =>
+  const filtered = allDocuments.filter((d) =>
     d.name.toLowerCase().includes(search.toLowerCase())
   );
 

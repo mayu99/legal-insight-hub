@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useMemo } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { supabase } from "@/integrations/supabase/client";
 import { FileText, Loader2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { useLocalDocuments } from "@/hooks/useLocalDocuments";
 
 interface Document {
   id: string;
@@ -21,8 +22,25 @@ interface DocumentPickerDialogProps {
 }
 
 export function DocumentPickerDialog({ open, onClose, onSelect, workflowTitle }: DocumentPickerDialogProps) {
-  const [documents, setDocuments] = useState<Document[]>([]);
+  const [supabaseDocs, setSupabaseDocs] = useState<Document[]>([]);
   const [loading, setLoading] = useState(true);
+  const localDocuments = useLocalDocuments();
+
+  // Merge Supabase + local documents (dedup by name)
+  const documents = useMemo(() => {
+    const supabaseNames = new Set(supabaseDocs.map((d) => d.name));
+    const localOnly = localDocuments
+      .filter((d) => !supabaseNames.has(d.name))
+      .map((d) => ({
+        id: d.id,
+        name: d.name,
+        file_path: d.file_path,
+        status: d.status,
+        file_type: d.file_type,
+        uploaded_at: d.uploaded_at,
+      }));
+    return [...supabaseDocs, ...localOnly];
+  }, [supabaseDocs, localDocuments]);
 
   useEffect(() => {
     if (open) {
@@ -32,7 +50,12 @@ export function DocumentPickerDialog({ open, onClose, onSelect, workflowTitle }:
         .select("id, name, file_path, status, file_type, uploaded_at")
         .order("uploaded_at", { ascending: false })
         .then(({ data }) => {
-          setDocuments(data || []);
+          setSupabaseDocs(data || []);
+          setLoading(false);
+        })
+        .catch(() => {
+          // Supabase unreachable — show local documents only
+          setSupabaseDocs([]);
           setLoading(false);
         });
     }

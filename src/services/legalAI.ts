@@ -1,30 +1,7 @@
-// Legal AI Service Layer
-// On localhost: calls Hugging Face Inference API directly
-// On production: routes through Supabase Edge Function
+// Legal AI Service Layer — LLM Integration
+// Handles chat, workflows, and document analysis
 
-const EDGE_FN_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/legal-ai`;
-
-const HF_DIRECT_URL = "https://router.huggingface.co/v1/chat/completions";
-const HF_MODEL = "meta-llama/Llama-3.1-8B-Instruct";
-
-function isLocal(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    (window.location.hostname === "localhost" ||
-      window.location.hostname === "127.0.0.1")
-  );
-}
-
-function getHfToken(): string {
-  const token = import.meta.env.VITE_HUGGING_FACE_ACCESS_TOKEN;
-  if (!token) {
-    throw new Error(
-      "VITE_HUGGING_FACE_ACCESS_TOKEN is not set in your .env file. " +
-        'Add: VITE_HUGGING_FACE_ACCESS_TOKEN="hf_your_key_here"'
-    );
-  }
-  return token;
-}
+import { callOpenAI, callOpenAIStream } from "./openaiService";
 
 export interface ChatMessage {
   id: string;
@@ -64,264 +41,40 @@ export interface FlaggedRisk {
   recommendation: string;
 }
 
-// ─── Direct HuggingFace calls (localhost) ───────────────────────────
+const DEFAULT_SYSTEM_PROMPT =
+  "You are an expert legal AI assistant. Analyze legal documents, identify risks, extract clauses, and provide actionable legal insights. Format your responses with clear markdown headings and bullet points.";
 
-async function callHuggingFaceDirect(
-  systemPrompt: string,
-  userPrompt: string
-): Promise<string> {
-  const token = getHfToken();
+const DOC_CONTEXT_SYSTEM_PROMPT =
+  "You are an expert legal AI assistant. You have been provided with the full text of a legal document. Use this document context to answer the user's question accurately and thoroughly. Always reference specific sections or clauses from the document when possible. Format your responses with clear markdown headings and bullet points.";
 
-  const res = await fetch(HF_DIRECT_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: HF_MODEL,
-      messages: [
-        { role: "system", content: systemPrompt || "You are a helpful legal AI assistant." },
-        { role: "user", content: userPrompt },
-      ],
-      max_tokens: 2048,
-      temperature: 0.7,
-      top_p: 0.9,
-      stream: false,
-    }),
-  });
+const MAX_CONTEXT_LENGTH = 6000;
 
-  if (!res.ok) {
-    const errText = await res.text();
-    console.error("HuggingFace API error:", res.status, errText);
-    throw new Error(`HuggingFace API error: ${res.status} — ${errText.slice(0, 200)}`);
+function buildUserPrompt(question: string, documentContext?: string): string {
+  if (!documentContext) return question;
+
+  let context = documentContext;
+  if (context.length > MAX_CONTEXT_LENGTH) {
+    context = context.slice(0, MAX_CONTEXT_LENGTH) + "\n\n[...Text Truncated]";
   }
 
-  const data = await res.json();
-  return data.choices?.[0]?.message?.content || "";
+  return `### DOCUMENT CONTEXT ###\n${context}\n\n### USER QUESTION ###\n${question}`;
 }
-
-async function callHuggingFaceDirectStream(
-  systemPrompt: string,
-  userPrompt: string,
-  onChunk: (chunk: string) => void
-): Promise<string> {
-  const token = getHfToken();
-
-  const res = await fetch(HF_DIRECT_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: HF_MODEL,
-      messages: [
-        { role: "system", content: systemPrompt || "You are a helpful legal AI assistant." },
-        { role: "user", content: userPrompt },
-      ],
-      max_tokens: 2048,
-      temperature: 0.7,
-      top_p: 0.9,
-      stream: true,
-    }),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    console.error("HuggingFace API error:", res.status, errText);
-    throw new Error(`HuggingFace API error: ${res.status} — ${errText.slice(0, 200)}`);
-  }
-
-  const reader = res.body!.getReader();
-  const decoder = new TextDecoder();
-  let fullContent = "";
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    let newlineIdx: number;
-    while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
-      const line = buffer.slice(0, newlineIdx).trim();
-      buffer = buffer.slice(newlineIdx + 1);
-
-      if (!line || line.startsWith(":")) continue;
-
-      const jsonStr = line.startsWith("data:") ? line.slice(5).trim() : line;
-      if (!jsonStr || jsonStr === "[DONE]") continue;
-
-      try {
-        const parsed = JSON.parse(jsonStr);
-        const token =
-          parsed.choices?.[0]?.delta?.content ||
-          parsed.token?.text ||
-          "";
-        if (token) {
-          fullContent += token;
-          onChunk(token);
-        }
-      } catch {
-        // Not valid JSON chunk, skip
-      }
-    }
-  }
-
-  // Flush remaining buffer
-  if (buffer.trim()) {
-    for (const line of buffer.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith(":")) continue;
-      const jsonStr = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed;
-      if (!jsonStr || jsonStr === "[DONE]") continue;
-      try {
-        const parsed = JSON.parse(jsonStr);
-        const token =
-          parsed.choices?.[0]?.delta?.content ||
-          parsed.token?.text ||
-          "";
-        if (token) {
-          fullContent += token;
-          onChunk(token);
-        }
-      } catch {
-        // skip
-      }
-    }
-  }
-
-  return fullContent;
-}
-
-// ─── Edge Function calls (production) ───────────────────────────────
-
-async function callEdgeFunction(
-  systemPrompt: string,
-  userPrompt: string,
-  filePaths?: string[]
-): Promise<string> {
-  const res = await fetch(EDGE_FN_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY}`,
-    },
-    body: JSON.stringify({ systemPrompt, userPrompt, stream: false, filePaths }),
-  });
-
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `Edge function error: ${res.status}`);
-  }
-
-  const data = await res.json();
-  return data.content;
-}
-
-async function callEdgeFunctionStream(
-  systemPrompt: string,
-  userPrompt: string,
-  onChunk: (chunk: string) => void,
-  filePaths?: string[]
-): Promise<string> {
-  const res = await fetch(EDGE_FN_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY}`,
-    },
-    body: JSON.stringify({ systemPrompt, userPrompt, stream: true, filePaths }),
-  });
-
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `Edge function error: ${res.status}`);
-  }
-
-  const reader = res.body!.getReader();
-  const decoder = new TextDecoder();
-  let fullContent = "";
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    let newlineIdx: number;
-    while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
-      const line = buffer.slice(0, newlineIdx).trim();
-      buffer = buffer.slice(newlineIdx + 1);
-
-      if (!line || line.startsWith(":")) continue;
-
-      const jsonStr = line.startsWith("data:") ? line.slice(5).trim() : line;
-      if (!jsonStr || jsonStr === "[DONE]") continue;
-
-      try {
-        const parsed = JSON.parse(jsonStr);
-        const token = parsed.token?.text || parsed.choices?.[0]?.delta?.content || "";
-        if (token) {
-          fullContent += token;
-          onChunk(token);
-        }
-      } catch {
-        // Not valid JSON chunk, skip
-      }
-    }
-  }
-
-  // Flush remaining buffer
-  if (buffer.trim()) {
-    for (const line of buffer.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith(":")) continue;
-      const jsonStr = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed;
-      if (!jsonStr || jsonStr === "[DONE]") continue;
-      try {
-        const parsed = JSON.parse(jsonStr);
-        const token = parsed.token?.text || parsed.choices?.[0]?.delta?.content || "";
-        if (token) {
-          fullContent += token;
-          onChunk(token);
-        }
-      } catch {
-        // skip
-      }
-    }
-  }
-
-  return fullContent;
-}
-
-// ─── Public API (auto-routes based on environment) ──────────────────
 
 export async function askQuestion(
   question: string,
   onChunk?: (chunk: string) => void,
-  filePaths?: string[]
+  _filePaths?: string[],
+  documentContext?: string
 ): Promise<ChatMessage> {
-  const systemPrompt =
-    "You are an expert legal AI assistant. Analyze legal documents, identify risks, extract clauses, and provide actionable legal insights. Format your responses with clear markdown headings and bullet points.";
+  const systemPrompt = documentContext ? DOC_CONTEXT_SYSTEM_PROMPT : DEFAULT_SYSTEM_PROMPT;
+  const userPrompt = buildUserPrompt(question, documentContext);
 
   let content: string;
 
-  if (isLocal()) {
-    // Direct HuggingFace call on localhost
-    if (onChunk) {
-      content = await callHuggingFaceDirectStream(systemPrompt, question, onChunk);
-    } else {
-      content = await callHuggingFaceDirect(systemPrompt, question);
-    }
+  if (onChunk) {
+    content = await callOpenAIStream(systemPrompt, userPrompt, onChunk);
   } else {
-    // Edge function on production
-    if (onChunk) {
-      content = await callEdgeFunctionStream(systemPrompt, question, onChunk, filePaths);
-    } else {
-      content = await callEdgeFunction(systemPrompt, question, filePaths);
-    }
+    content = await callOpenAI(systemPrompt, userPrompt);
   }
 
   return {
@@ -336,34 +89,23 @@ export async function askQuestion(
 export async function runWorkflow(
   systemPrompt: string,
   userPrompt: string,
-  filePaths?: string[]
+  _filePaths?: string[],
+  jsonMode?: boolean
 ): Promise<string> {
-  if (isLocal()) {
-    return callHuggingFaceDirect(systemPrompt, userPrompt);
-  }
-  return callEdgeFunction(systemPrompt, userPrompt, filePaths);
+  return callOpenAI(systemPrompt, userPrompt, { jsonMode });
 }
 
 export async function analyzeDocument(documentId: string): Promise<AnalysisResult> {
-  const systemPrompt = "You are a legal document analyst. Provide a comprehensive analysis.";
-  const userPrompt = `Analyze document ${documentId}.`;
-
-  let content: string;
-  if (isLocal()) {
-    content = await callHuggingFaceDirect(systemPrompt, userPrompt);
-  } else {
-    content = await callEdgeFunction(systemPrompt, userPrompt);
-  }
-
+  const content = await callOpenAI(
+    "You are a legal document analyst. Provide a comprehensive analysis.",
+    `Analyze document ${documentId}.`
+  );
   return { summary: content, clauses: [], risks: [] };
 }
 
 export async function summarize(documentId: string): Promise<string> {
-  const systemPrompt = "You are a legal document summarizer.";
-  const userPrompt = `Summarize document ${documentId}.`;
-
-  if (isLocal()) {
-    return callHuggingFaceDirect(systemPrompt, userPrompt);
-  }
-  return callEdgeFunction(systemPrompt, userPrompt);
+  return callOpenAI(
+    "You are a legal document summarizer.",
+    `Summarize document ${documentId}.`
+  );
 }

@@ -22,34 +22,32 @@ interface RiskAnalysisPanelProps {
   onBack: () => void;
   documentName?: string;
   filePath?: string;
+  documentText?: string;
 }
 
-export function RiskAnalysisPanel({ onBack, documentName, filePath }: RiskAnalysisPanelProps) {
+export function RiskAnalysisPanel({ onBack, documentName, filePath, documentText }: RiskAnalysisPanelProps) {
   const [loading, setLoading] = useState(true);
   const [risks, setRisks] = useState<RiskClause[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const workflow = WORKFLOW_PROMPTS["clause-risk-analysis"];
-    const docText = `Document: ${documentName || "Uploaded legal document"}`;
+    const docText = documentText || `Document: ${documentName || "Uploaded legal document"}`;
 
-    runWorkflow(workflow.systemPrompt, workflow.userTemplate(docText), filePath ? [filePath] : undefined)
+    runWorkflow(workflow.systemPrompt, workflow.userTemplate(docText), filePath ? [filePath] : undefined, workflow.jsonMode)
       .then((result) => {
         try {
-          const jsonMatch = result.match(/\[[\s\S]*\]/);
-          if (jsonMatch) {
-            const parsed = JSON.parse(jsonMatch[0]);
-            // Normalize keys (AI might use different casing)
-            const normalized = parsed.map((r: any) => ({
-              clauseName: r.clauseName || r.clause_name || r["Clause Name"] || "Unknown",
-              riskLevel: r.riskLevel || r.risk_level || r["Risk Level"] || "Medium",
-              reason: r.reason || r["Reason for Risk"] || r.risk_reason || "",
-              mitigation: r.mitigation || r["Suggested Mitigation"] || r.suggested_mitigation || "",
-            }));
-            setRisks(normalized);
-          } else {
-            setError("Could not parse risk analysis from AI response.");
-          }
+          const parsed = JSON.parse(result);
+          const risksArray = parsed.risks || parsed;
+          const arr = Array.isArray(risksArray) ? risksArray : [];
+          // Normalize keys (AI might use different casing)
+          const normalized = arr.map((r: any) => ({
+            clauseName: r.clauseName || r.clause_name || r["Clause Name"] || "Unknown",
+            riskLevel: r.riskLevel || r.risk_level || r["Risk Level"] || "Medium",
+            reason: r.reason || r["Reason for Risk"] || r.risk_reason || "",
+            mitigation: r.mitigation || r["Suggested Mitigation"] || r.suggested_mitigation || "",
+          }));
+          setRisks(normalized);
         } catch {
           setError("Failed to parse risk analysis JSON.");
         }
@@ -57,7 +55,7 @@ export function RiskAnalysisPanel({ onBack, documentName, filePath }: RiskAnalys
       })
       .catch((err) => {
         console.error("Risk analysis failed:", err);
-        setError(err.message || "Failed to run risk analysis");
+        setError("Unable to generate precise answer at this time. Please try again.");
         setLoading(false);
       });
   }, [documentName]);
@@ -89,7 +87,7 @@ export function RiskAnalysisPanel({ onBack, documentName, filePath }: RiskAnalys
           {loading ? (
             <div className="flex items-center justify-center py-16 text-muted-foreground">
               <Loader2 className="h-5 w-5 animate-spin mr-2" />
-              Running risk analysis via AI model...
+              Generating precise answer...
             </div>
           ) : error ? (
             <div className="text-sm text-destructive py-4">{error}</div>

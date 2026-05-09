@@ -10,9 +10,10 @@ interface DraftDrawerProps {
   onClose: () => void;
   documentName?: string;
   filePath?: string;
+  documentText?: string;
 }
 
-export function DraftDrawer({ open, onClose, documentName, filePath }: DraftDrawerProps) {
+export function DraftDrawer({ open, onClose, documentName, filePath, documentText }: DraftDrawerProps) {
   const [loading, setLoading] = useState(true);
   const [content, setContent] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -24,7 +25,7 @@ export function DraftDrawer({ open, onClose, documentName, filePath }: DraftDraw
       setError(null);
 
       const workflow = WORKFLOW_PROMPTS["draft-client-alert"];
-      const docText = `Document: ${documentName || "Uploaded legal document"}`;
+      const docText = documentText || `Document: ${documentName || "Uploaded legal document"}`;
 
       runWorkflow(workflow.systemPrompt, workflow.userTemplate(docText), filePath ? [filePath] : undefined)
         .then((result) => {
@@ -33,7 +34,7 @@ export function DraftDrawer({ open, onClose, documentName, filePath }: DraftDraw
         })
         .catch((err) => {
           console.error("Draft generation failed:", err);
-          setError(err.message || "Failed to generate draft");
+          setError("Unable to generate precise answer at this time. Please try again.");
           setLoading(false);
         });
     }
@@ -54,7 +55,7 @@ export function DraftDrawer({ open, onClose, documentName, filePath }: DraftDraw
             <div className="space-y-4">
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
                 <span className="h-2 w-2 rounded-full bg-primary animate-pulse" />
-                Generating client alert via AI model...
+                Generating precise answer...
               </div>
               <Skeleton className="h-6 w-3/4" />
               <Skeleton className="h-4 w-full" />

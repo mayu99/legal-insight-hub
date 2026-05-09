@@ -15,9 +15,12 @@ import {
   Loader2,
 } from "lucide-react";
 import { askQuestion, runWorkflow, type ChatMessage } from "@/services/legalAI";
+import { extractPdfText } from "@/services/openaiService";
 import { WORKFLOW_PROMPTS } from "@/config/workflowPrompts";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "@/hooks/use-toast";
+import { addLocalDocument, getDocumentText, getCachedFile } from "@/stores/localDocumentStore";
+import { saveLocalChatSession } from "@/stores/chatHistoryStore";
 import ReactMarkdown from "react-markdown";
 import { DraftDrawer } from "@/components/workflows/DraftDrawer";
 import { TimelineView } from "@/components/workflows/TimelineView";
@@ -67,10 +70,24 @@ export default function Index() {
   const [pendingWorkflow, setPendingWorkflow] = useState<ActiveWorkflow>(null);
   const [attachedFiles, setAttachedFiles] = useState<AttachedFile[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [activeDocumentText, setActiveDocumentText] = useState<string>("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const navigate = useNavigate();
   const location = useLocation();
+
+  // Recover activeDocumentText from localStorage if component state was lost (e.g. navigation)
+  useEffect(() => {
+    if (!activeDocumentText) {
+      // Check attached files first, then fall back to any locally stored document
+      const localDocs = JSON.parse(localStorage.getItem("legal-hub-local-documents") || "[]");
+      const docWithText = localDocs.find((d: { extractedText?: string }) => d.extractedText);
+      if (docWithText?.extractedText) {
+        console.log("Recovered document text from localStorage for:", docWithText.name, "length:", docWithText.extractedText.length);
+        setActiveDocumentText(docWithText.extractedText);
+      }
+    }
+  }, []);
 
   // Handle "New Chat" and "Restore Session" from navigation state
   useEffect(() => {
@@ -100,10 +117,28 @@ export default function Index() {
         ? firstUserMsg.content.slice(0, 80) + (firstUserMsg.content.length > 80 ? "..." : "")
         : "Untitled Chat";
 
-      await supabase.from("chat_sessions").insert({
+      const sessionId = crypto.randomUUID();
+      const now = new Date().toISOString();
+
+      // Always save to localStorage (guaranteed to work)
+      saveLocalChatSession({
+        id: sessionId,
         title,
         messages: JSON.parse(JSON.stringify(messages)),
+        created_at: now,
+        updated_at: now,
       });
+
+      // Also try Supabase (non-blocking)
+      try {
+        await supabase.from("chat_sessions").insert({
+          title,
+          messages: JSON.parse(JSON.stringify(messages)),
+        });
+      } catch (err) {
+        // Supabase may be unreachable — chat is still saved locally
+        console.warn("Failed to save chat to Supabase (using local fallback):", err);
+      }
     }
 
     // Reset state for new chat
@@ -119,33 +154,103 @@ export default function Index() {
     setPickerOpen(true);
   }
 
-  function handleDocumentSelected(doc: { id: string; name: string; file_path: string }) {
+  async function fetchAndExtractDocument(doc: { id: string; name: string; file_path: string }): Promise<string> {
+    // 1. Check local store for already-extracted text
+    const localText = getDocumentText(doc.id);
+    if (localText) {
+      console.log("Using locally cached text for", doc.name, "length:", localText.length);
+      return localText;
+    }
+
+    // 2. Check in-memory file cache (uploaded this session)
+    const cachedFile = getCachedFile(doc.id);
+    if (cachedFile) {
+      const text = await extractPdfText(cachedFile);
+      console.log("Extracted text from cached file:", text.length);
+      return text;
+    }
+
+    // 3. Fall back to Supabase Storage download
+    const { data: blobData, error: dlError } = await supabase.storage
+      .from("legal-documents")
+      .download(doc.file_path);
+    if (dlError || !blobData) {
+      throw new Error(`Failed to download document: ${dlError?.message || "No data"}`);
+    }
+
+    // Convert blob to File for extractPdfText
+    const file = new File([blobData], doc.name, { type: "application/pdf" });
+    const text = await extractPdfText(file);
+    console.log("Extracted PDF text length:", text.length);
+    return text;
+  }
+
+  async function handleDocumentSelected(doc: { id: string; name: string; file_path: string }) {
     setPickerOpen(false);
     setLatestDocName(doc.name);
     setLatestDocFilePath(doc.file_path);
 
-    switch (pendingWorkflow) {
-      case "draft-client-alert":
-        setDraftDrawerOpen(true);
-        break;
-      case "extract-chronology":
-        setActiveWorkflow("extract-chronology");
-        break;
-      case "clause-risk-analysis":
-        setActiveWorkflow("clause-risk-analysis");
-        break;
-      case "summarize-obligations":
-        triggerObligationsSummary();
-        break;
-    }
+    const selectedWorkflow = pendingWorkflow;
     setPendingWorkflow(null);
+
+    // Show loading message in chat
+    const loadingMsg: ChatMessage = {
+      id: crypto.randomUUID(),
+      role: "assistant",
+      content: `⏳ Fetching and analyzing **${doc.name}**...`,
+      timestamp: new Date(),
+    };
+    setMessages((prev) => [...prev, loadingMsg]);
+    setIsLoading(true);
+
+    try {
+      // Fetch PDF from Supabase Storage and extract text
+      const extractedText = await fetchAndExtractDocument(doc);
+      setActiveDocumentText(extractedText);
+
+      // Update document status to "analyzed"
+      await supabase.from("documents").update({ status: "analyzed" }).eq("id", doc.id);
+
+      // Remove loading message
+      setMessages((prev) => prev.filter((m) => m.id !== loadingMsg.id));
+      setIsLoading(false);
+
+      // Route to the correct workflow with extracted text
+      switch (selectedWorkflow) {
+        case "draft-client-alert":
+          setDraftDrawerOpen(true);
+          break;
+        case "extract-chronology":
+          setActiveWorkflow("extract-chronology");
+          break;
+        case "clause-risk-analysis":
+          setActiveWorkflow("clause-risk-analysis");
+          break;
+        case "summarize-obligations":
+          triggerObligationsSummary(extractedText);
+          break;
+      }
+    } catch (err) {
+      console.error("Document extraction failed:", err);
+      setMessages((prev) => {
+        const filtered = prev.filter((m) => m.id !== loadingMsg.id);
+        return [...filtered, {
+          id: crypto.randomUUID(),
+          role: "assistant" as const,
+          content: `❌ Failed to extract text from **${doc.name}**. Please try again.`,
+          timestamp: new Date(),
+        }];
+      });
+      setIsLoading(false);
+    }
   }
 
-  async function triggerObligationsSummary() {
+  async function triggerObligationsSummary(docText?: string) {
+    const textToUse = docText || activeDocumentText;
     const systemMsg: ChatMessage = {
       id: crypto.randomUUID(),
       role: "assistant",
-      content: "⏳ Analyzing obligations via AI model...",
+      content: "⏳ Generating precise answer...",
       timestamp: new Date(),
     };
     setMessages((prev) => [...prev, systemMsg]);
@@ -153,9 +258,8 @@ export default function Index() {
 
     try {
       const workflow = WORKFLOW_PROMPTS["summarize-obligations"];
-      const docText = `Document: ${latestDocName || "Uploaded legal document"}`;
-      const docPaths = latestDocFilePath ? [latestDocFilePath] : undefined;
-      const result = await runWorkflow(workflow.systemPrompt, workflow.userTemplate(docText), docPaths);
+      const contextText = textToUse || `Document: ${latestDocName || "Uploaded legal document"}`;
+      const result = await runWorkflow(workflow.systemPrompt, workflow.userTemplate(contextText), undefined, workflow.jsonMode);
 
       const resultMsg: ChatMessage = {
         id: crypto.randomUUID(),
@@ -203,17 +307,36 @@ export default function Index() {
     const filePaths = attachedFiles.map((f) => f.file_path);
 
     try {
+      // Attempt to recover document context if it was lost
+      let docContext = activeDocumentText;
+      if (!docContext && attachedFiles.length > 0) {
+        const localDocs = JSON.parse(localStorage.getItem("legal-hub-local-documents") || "[]");
+        for (const af of attachedFiles) {
+          const match = localDocs.find((d: { id: string; extractedText?: string }) => d.id === af.id && d.extractedText);
+          if (match?.extractedText) {
+            docContext = match.extractedText;
+            setActiveDocumentText(docContext);
+            console.log("Recovered document context from localStorage for:", af.name);
+            break;
+          }
+        }
+      }
+
+      console.log("Sending question to AI. Document context length:", docContext?.length || 0);
+
       const response = await askQuestion(query, (chunk) => {
         setStreamingContent((prev) => prev + chunk);
-      }, filePaths.length > 0 ? filePaths : undefined);
+      }, filePaths.length > 0 ? filePaths : undefined, docContext || undefined);
       setMessages((prev) => [...prev, response]);
-    } catch {
+    } catch (error) {
+      console.error("AI API Error:", error);
+      const errorDetail = error instanceof Error ? error.message : String(error);
       setMessages((prev) => [
         ...prev,
         {
           id: crypto.randomUUID(),
           role: "assistant",
-          content: "I encountered an error processing your request. Please try again.",
+          content: `Unable to generate precise answer at this time. Error: ${errorDetail}. Please try again.`,
           timestamp: new Date(),
         },
       ]);
@@ -235,55 +358,84 @@ export default function Index() {
     if (!files?.length) return;
     setUploading(true);
     const uploadedFiles: AttachedFile[] = [];
-    try {
-      for (const file of Array.from(files)) {
-        const filePath = `uploads/${Date.now()}_${file.name}`;
-        const { error: uploadError } = await supabase.storage
-          .from("legal-documents")
-          .upload(filePath, file);
-        if (uploadError) throw uploadError;
 
-        const fileType = file.name.split(".").pop()?.toLowerCase() || "unknown";
-        const { data: docData, error: dbError } = await supabase.from("documents").insert({
-          name: file.name,
-          file_path: filePath,
-          status: "pending",
-          file_type: fileType,
-        }).select("id, name").single();
-        if (dbError) throw dbError;
-        uploadedFiles.push({ name: docData.name, id: docData.id, file_path: filePath });
+    for (const file of Array.from(files)) {
+      const localId = crypto.randomUUID();
+      const filePath = `uploads/${Date.now()}_${file.name}`;
+      const fileType = file.name.split(".").pop()?.toLowerCase() || "unknown";
+
+      // 1. Extract PDF text client-side FIRST (always works, no network needed)
+      let extractedText = "";
+      if (fileType === "pdf") {
+        try {
+          extractedText = await extractPdfText(file);
+          console.log("Extracted PDF text length:", extractedText.length);
+        } catch (extractErr) {
+          console.warn("PDF text extraction failed:", extractErr);
+        }
+      }
+      if (extractedText) {
+        setActiveDocumentText(extractedText);
       }
 
-      // Add attached files to state
+      // 2. Store in local document store (always succeeds)
+      addLocalDocument(
+        {
+          id: localId,
+          name: file.name,
+          file_path: filePath,
+          status: extractedText ? "analyzed" : "pending",
+          folder: null,
+          file_type: fileType,
+          uploaded_at: new Date().toISOString(),
+          isLocal: true,
+          extractedText,
+        },
+        file
+      );
+
+      uploadedFiles.push({ name: file.name, id: localId, file_path: filePath });
+
+      // 3. Try Supabase sync in background (non-blocking — don't fail if unavailable)
+      try {
+        await supabase.storage.from("legal-documents").upload(filePath, file);
+        await supabase.from("documents").insert({
+          name: file.name,
+          file_path: filePath,
+          status: extractedText ? "analyzed" : "pending",
+          file_type: fileType,
+        });
+      } catch {
+        // Supabase sync failed — document is still usable from local store
+        console.warn("Supabase sync skipped (offline or bucket missing)");
+      }
+    }
+
+    if (uploadedFiles.length > 0) {
       setAttachedFiles((prev) => [...prev, ...uploadedFiles]);
       setLatestDocName(uploadedFiles[0]?.name);
 
-      // Show upload confirmation as a system message in chat
       const fileNames = uploadedFiles.map((f) => f.name).join(", ");
       const uploadMsg: ChatMessage = {
         id: crypto.randomUUID(),
         role: "assistant",
-        content: `📎 **Document uploaded:** ${fileNames}\n\nThe document has been saved to your Vault and is ready for analysis. You can now ask questions about it — for example:\n\n- *"Summarize this document"*\n- *"What are the key risks?"*\n- *"Extract all obligations"*`,
+        content: `📎 **Document uploaded:** ${fileNames}\n\nThe document is ready for analysis. You can now ask questions about it — for example:\n\n- *"Summarize this document"*\n- *"What are the key risks?"*\n- *"Extract all obligations"*`,
         timestamp: new Date(),
       };
       setMessages((prev) => [...prev, uploadMsg]);
-
       toast({ title: "Document uploaded", description: `${files.length} file(s) ready for analysis.` });
-    } catch (err) {
-      console.error("Upload failed:", err);
-      toast({ title: "Upload failed", description: "Could not upload document.", variant: "destructive" });
-    } finally {
-      setUploading(false);
-      e.target.value = "";
     }
+
+    setUploading(false);
+    e.target.value = "";
   }
   // Workflow full-screen views
   if (activeWorkflow === "extract-chronology") {
-    return <TimelineView onBack={handleBackToHome} documentName={latestDocName} filePath={latestDocFilePath} />;
+    return <TimelineView onBack={handleBackToHome} documentName={latestDocName} filePath={latestDocFilePath} documentText={activeDocumentText} />;
   }
 
   if (activeWorkflow === "clause-risk-analysis") {
-    return <RiskAnalysisPanel onBack={handleBackToHome} documentName={latestDocName} filePath={latestDocFilePath} />;
+    return <RiskAnalysisPanel onBack={handleBackToHome} documentName={latestDocName} filePath={latestDocFilePath} documentText={activeDocumentText} />;
   }
 
   return (
@@ -294,11 +446,12 @@ export default function Index() {
         onSelect={handleDocumentSelected}
         workflowTitle={workflows.find(w => w.key === pendingWorkflow)?.title || ""}
       />
-      <DraftDrawer
-        open={draftDrawerOpen}
-        onClose={() => setDraftDrawerOpen(false)}
-        documentName={latestDocName}
-        filePath={latestDocFilePath}
+        <DraftDrawer
+          open={draftDrawerOpen}
+          onClose={() => setDraftDrawerOpen(false)}
+          documentName={latestDocName}
+          filePath={latestDocFilePath}
+          documentText={activeDocumentText}
       />
 
       {messages.length > 0 ? (
@@ -341,7 +494,7 @@ export default function Index() {
               <div className="flex justify-start">
                 <div className="rounded-lg px-4 py-3 bg-muted flex items-center gap-2 text-muted-foreground">
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  Processing legal data...
+                  Generating precise answer...
                 </div>
               </div>
             )}

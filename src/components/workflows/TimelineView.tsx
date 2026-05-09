@@ -15,26 +15,33 @@ interface TimelineViewProps {
   onBack: () => void;
   documentName?: string;
   filePath?: string;
+  documentText?: string;
 }
 
-export function TimelineView({ onBack, documentName, filePath }: TimelineViewProps) {
+export function TimelineView({ onBack, documentName, filePath, documentText }: TimelineViewProps) {
   const [loading, setLoading] = useState(true);
   const [events, setEvents] = useState<TimelineEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const workflow = WORKFLOW_PROMPTS["extract-chronology"];
-    const docText = `Document: ${documentName || "Uploaded legal document"}`;
+    const docText = documentText || `Document: ${documentName || "Uploaded legal document"}`;
 
-    runWorkflow(workflow.systemPrompt, workflow.userTemplate(docText), filePath ? [filePath] : undefined)
+    runWorkflow(workflow.systemPrompt, workflow.userTemplate(docText), filePath ? [filePath] : undefined, workflow.jsonMode)
       .then((result) => {
         try {
-          // Try to parse JSON from the response
-          const jsonMatch = result.match(/\[[\s\S]*\]/);
-          if (jsonMatch) {
-            setEvents(JSON.parse(jsonMatch[0]));
+          const parsed = JSON.parse(result);
+          const eventsArray = parsed.events || parsed;
+          if (Array.isArray(eventsArray)) {
+            setEvents(eventsArray);
           } else {
-            setError("Could not parse timeline data from AI response.");
+            // Fallback: try regex extraction
+            const jsonMatch = result.match(/\[[\s\S]*\]/);
+            if (jsonMatch) {
+              setEvents(JSON.parse(jsonMatch[0]));
+            } else {
+              setError("Could not parse timeline data from AI response.");
+            }
           }
         } catch {
           setError("Failed to parse timeline JSON from AI response.");
@@ -43,7 +50,7 @@ export function TimelineView({ onBack, documentName, filePath }: TimelineViewPro
       })
       .catch((err) => {
         console.error("Timeline extraction failed:", err);
-        setError(err.message || "Failed to extract chronology");
+        setError("Unable to generate precise answer at this time. Please try again.");
         setLoading(false);
       });
   }, [documentName]);
@@ -65,7 +72,7 @@ export function TimelineView({ onBack, documentName, filePath }: TimelineViewPro
       {loading ? (
         <div className="flex items-center justify-center py-16 text-muted-foreground">
           <Loader2 className="h-5 w-5 animate-spin mr-2" />
-          Extracting chronology via AI model...
+          Generating precise answer...
         </div>
       ) : error ? (
         <div className="text-sm text-destructive py-8">{error}</div>
